@@ -1,26 +1,23 @@
-# SchoolCRM on the owezzy-db k3s node
+# SchoolCRM on the owezzy-nation k3s node
 
-SchoolCRM runs on a single-node k3s cluster on the `owezzy-db` VPS (bead
-`schoolCRM-5ho`). Railway is retired; the 30 October 2026 database dump is the
-authoritative data (see `docs/deployment/2026-10-31-database-preparation.md`).
+SchoolCRM runs on a single-node k3s cluster on the `owezzy-nation` VPS.
+It moved there on 23 December 2026, after the `owezzy-db`
+VPS was cancelled; the database was restored from the 14 November 2026 nightly
+backup, so anything written after 14 November 16:48 UTC was lost.
 The manifests are the Kustomize overlay in `zarf/k8s/vps`, built on `zarf/k8s/base`.
-The earlier Docker Compose files for this host were removed in `schoolCRM-5ho.11`.
 
 ## Host and isolation
 
-The VPS has 4 vCPU, 7.9 GB RAM and about 87 GB free disk. It is shared:
+The VPS has 6 vCPU, 11 GB RAM and a 193 GB disk. It is shared with GG-Garage,
+whose Helm charts (in the `gg-garage` repository) own the cluster setup:
 
-- **GG-Garage's PostgreSQL and the portfolio's Neo4j run in Docker, outside the
-  cluster.** Their containers, volumes, identities and limits must stay intact.
-  Never recreate them as part of a SchoolCRM release.
-- **k3s v1.37.2+k3s1** (`/etc/rancher/k3s/config.yaml`) has `servicelb` and
-  `traefik` disabled, so ports 80/443 stay free: certbot renews
-  `db.owenadirah.com` in standalone mode on port 80. Secrets are encrypted at rest.
-  The kubelet reserves 3072 Mi for Docker (PostgreSQL capped at 1.5 GiB, Neo4j
-  at 1 GiB), k3s and the OS, which leaves 4364 Mi for pods across all
-  namespaces (SchoolCRM, Flux, GG-Garage, HRAS).
-- **ufw** allows the pod (`10.42.0.0/16`) and service (`10.43.0.0/16`) ranges.
-  The Kubernetes API (6443) and kubelet (10250) are not reachable from outside.
+- **The shared PostgreSQL server is the `postgres` StatefulSet in the
+  `postgres` namespace** (`zarf/helm/postgres` in `gg-garage`). It holds the
+  `garage`, `garagerag` and `schoolcrm` databases. Never recreate it or its
+  volume as part of a SchoolCRM release.
+- **The portfolio's Neo4j runs in Docker** (`/opt/neo4j`), outside the cluster.
+- **ufw** allows SSH only. The Kubernetes API (6443) is reached through an SSH
+  tunnel (see below); nothing else is reachable from outside.
 - **Namespace `schoolcrm`** enforces the `restricted` pod-security level. Every
   container runs as a non-root user with a read-only root filesystem, no
   privilege escalation and all capabilities dropped. A ResourceQuota (1 CPU and
@@ -28,30 +25,22 @@ The VPS has 4 vCPU, 7.9 GB RAM and about 87 GB free disk. It is shared:
   release's migration Jobs running together) keeps SchoolCRM inside its share. A NetworkPolicy
   admits traffic only from pods in the same namespace.
 - **Nothing binds a host port.** Public traffic arrives through the outbound-only
-  `cloudflared` connector in the namespace.
+  `cloudflared` connector in the namespace (tunnel `schoolcrm-owezzy-db`).
 
 ## Database access
 
-The `schoolcrm` database and login role on the shared server have a fresh
-credential, a 25-connection limit and no superuser, role-creation,
-database-creation or replication rights. pgvector is installed by the database
-administrator.
+The `schoolcrm` database and login role on the shared server have no superuser,
+role-creation, database-creation or replication rights. The role's password is
+`SCHOOLCRM_DB_PASSWORD` in the `postgres-passwords` Secret (namespace
+`postgres`); pgvector is installed by the chart.
 
 Pods reach PostgreSQL through the `postgres` ExternalName Service, which points
-at `db.owenadirah.com` (a DNS-only record for the node). Docker's published port
-re-addresses that traffic, so PostgreSQL sees every pod as `172.19.0.1`, the
-`postgres_default` gateway. `/opt/postgres/pg_hba.conf` therefore allows:
+at `postgres.postgres.svc.cluster.local`. The server's NetworkPolicy admits the
+`schoolcrm` namespace on port 5432, and its `pg_hba` allows:
 
 ```text
-hostssl schoolcrm schoolcrm 172.19.0.1/32 scram-sha-256
+hostssl schoolcrm schoolcrm 10.42.0.0/16 scram-sha-256
 ```
-
-That rule sits before the explicit rejections of the `schoolcrm` role, and the
-connection must use TLS. `172.19.0.1` covers any process on the host, not only
-pods; the password and TLS remain the boundary. The file is a single-file bind
-mount: edit it in place (keep the inode), validate with `pg_hba_file_rules`,
-then `select pg_reload_conf()`. Never restart or recreate the container for a
-rule change.
 
 Services set `*_DB_HOST=postgres:5432`, `*_DB_NAME=schoolcrm`,
 `*_DB_USER=schoolcrm`, `*_DB_DISABLE_TLS=false` and at most 10 open connections.
@@ -60,47 +49,40 @@ overlay removes them.
 
 ## Access from a workstation
 
-```sh
-ssh -f -N -L 16443:127.0.0.1:6443 owezzy-db
-export KUBECONFIG=~/.kube/owezzy-k3s.yaml   # mode 0600; full cluster admin
-kubectl get pods -n schoolcrm
-```
+The `owezzy-k3s` context in `~/.kube/config` talks to the API through an SSH
+tunnel on `127.0.0.1:16443`:
 
-Close the tunnel afterwards (`pkill -f '16443:127.0.0.1:6443'`).
+```sh
+ssh -f -N -L 16443:127.0.0.1:6443 owezzy-nation
+kubectl --context owezzy-k3s get pods -n schoolcrm
+```
 
 ## Secrets
 
-The secret files prepared on 30 October live in `/opt/schoolcrm/secrets`
-(root-owned, 0700/0600). Create the Kubernetes Secrets **on the VPS** so values
-never leave it or reach a terminal, log or the repository:
+Create the Kubernetes Secrets **on the VPS** so values never leave it or reach a
+terminal, log or the repository. On owezzy-nation they were generated there:
 
-```sh
-cd /opt/schoolcrm/secrets
-k3s kubectl -n schoolcrm create secret generic api-env --from-env-file=api.env
-k3s kubectl -n schoolcrm create secret generic auth-env --from-env-file=auth.env
-k3s kubectl -n schoolcrm create secret generic auth-keys --from-file=auth-keys/
-python3 - <<'EOF' | k3s kubectl -n schoolcrm create secret generic rag-env --from-env-file=/dev/stdin
-from urllib.parse import quote
-env = dict(l.split("=", 1) for l in open("api.env").read().splitlines() if "=" in l)
-print(open("rag-provider.env").read().rstrip("\n"))
-print("RAG_CURRICULUM_DATABASE_URL=postgresql://schoolcrm:"
-      + quote(env["SCHOOLCRM_DB_PASSWORD"], safe="")
-      + "@postgres:5432/schoolcrm?sslmode=require")
-EOF
-```
+- `api-env`, `auth-env` and `rag-env` take the database password from the
+  `postgres-passwords` Secret.
+- Auth has a new signing key (`openssl genrsa 2048`, saved as `<kid>.pem`) and
+  issuer `https://schoolcrm.owenadirah.com`. The Railway-era keys were lost
+  with owezzy-db, so tokens issued before the move are no longer valid; users
+  sign in again with their existing passwords.
+- `cloudflared-token` is the token of the existing `schoolcrm-owezzy-db`
+  tunnel (`cloudflared tunnel token schoolcrm-owezzy-db`, piped to the VPS).
+- The RAG provider keys are typed by the owner at hidden prompts:
+  `ssh -t owezzy-nation /root/schoolcrm-provider-keys.sh`.
 
 | Secret | Keys | Used by |
 |---|---|---|
 | `api-env` | `SCHOOLCRM_DB_PASSWORD` | API, `schoolcrm-migrate` |
 | `auth-env` | `AUTH_DB_PASSWORD`, `AUTH_AUTH_ACTIVE_KID`, `AUTH_AUTH_ISSUER` | auth |
 | `auth-keys` | signing key `.pem` files (mounted read-only at `/run/schoolcrm-keys`) | auth |
-| `rag-env` | `RAG_CURRICULUM_DATABASE_URL`, Cloudflare and DeepSeek provider keys | RAG and its migrations |
+| `rag-env` | `RAG_CURRICULUM_DATABASE_URL`, `RAG_CLOUDFLARE_ACCOUNT_ID`, `RAG_CLOUDFLARE_API_TOKEN`, `RAG_DEEPSEEK_API_KEY` | RAG and its migrations |
 | `web-admin-env` (optional) | `google_maps_api_key` (browser-visible; restrict by referrer) | web-admin |
 | `cloudflared-token` | `token` from the Cloudflare tunnel | cloudflared |
 
-Auth's issuer, active key ID and signing keys are the ones the Railway
-deployment used, so existing tokens and the RAG service stay compatible. Do not
-use the repository's development keys. Rotate a Secret with
+Do not use the repository's development keys. Rotate a Secret with
 `kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -` on the
 VPS, then `kubectl rollout restart` the consumer.
 
@@ -178,7 +160,13 @@ settings, so k3s can pull without a credential.
 
 ## Backups
 
-A nightly job copies SchoolCRM off the host to the R2 bucket
+**On owezzy-nation the host timer below is not installed yet** (it used the
+Docker PostgreSQL container on owezzy-db). Until it is ported, the shared
+server's `postgres-backup` CronJob (gg-garage `zarf/helm/postgres`) dumps the
+`schoolcrm` database nightly at 03:15 UTC to R2 `gg-garage-backups`
+(see that chart's README); the RAG files volume is not backed up yet.
+
+On owezzy-db, a nightly job copied SchoolCRM off the host to the R2 bucket
 `schoolcrm-backups`. Backups are encrypted on the VPS before upload and can be
 decrypted only with the "SchoolCRM Backups" private key, which is held by the
 owner (password manager) and never on the VPS.
