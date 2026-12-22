@@ -406,13 +406,13 @@ dev-database-restart:
 	$(KUBECTL) rollout restart statefulset database --namespace=$(NAMESPACE)
 
 # ==============================================================================
-# Production on the owezzy-db k3s node (docs/vps-deployment.md, zarf/k8s/vps)
+# Production on the owezzy-nation k3s node (docs/vps-deployment.md, zarf/k8s/vps)
 #
 # Releases deploy themselves: pushing a v* tag runs .github/workflows/release.yml,
 # which pushes the images to GHCR, and Flux in the cluster applies that tag.
 # These targets are the one-off admin steps. kubectl talks to the API through
 # an SSH tunnel:
-#   ssh -f -N -L 16443:127.0.0.1:6443 owezzy-db
+#   ssh -f -N -L 16443:127.0.0.1:6443 owezzy-nation
 #   export KUBECONFIG=~/.kube/owezzy-k3s.yaml
 
 VPS_KUBECTL := kubectl --namespace=schoolcrm

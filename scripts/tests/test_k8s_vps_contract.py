@@ -1,4 +1,4 @@
-"""Validate the SchoolCRM k3s overlay (zarf/k8s/vps) for the shared owezzy-db node.
+"""Validate the SchoolCRM k3s overlay (zarf/k8s/vps) for the shared owezzy-nation node.
 
 Run with python3 -m unittest discover -s scripts/tests -p test_k8s_vps_contract.py.
 Needs the kustomize binary and PyYAML. No cluster, images or credentials are used.

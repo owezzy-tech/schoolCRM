@@ -1,6 +1,6 @@
 # Publish a release's images. Pushing a v* tag (the release tag on main) tests
 # the tagged commit and pushes one linux/amd64 image per service to GHCR, tagged
-# with the release. Flux in the owezzy-db cluster deploys the tag itself; this
+# with the release. Flux in the owezzy-nation cluster deploys the tag itself; this
 # workflow has no access to the server.
 name: release
 

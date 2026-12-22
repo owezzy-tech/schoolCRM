@@ -1,6 +1,6 @@
-# Shared SchoolCRM resources on the owezzy-db k3s node (bead schoolCRM-5ho.11).
-# The node also runs GG-Garage and HRAS namespaces; the quota keeps SchoolCRM inside
-# its share of the 4364Mi the kubelet allocates to pods (see docs/vps-deployment.md).
+# Shared SchoolCRM resources on the owezzy-nation k3s node (bead schoolCRM-5ho.11).
+# The node also runs GG-Garage and the shared PostgreSQL; the quota keeps SchoolCRM
+# inside its share of the node (see docs/vps-deployment.md).
 
 apiVersion: v1
 kind: Namespace
@@ -47,10 +47,10 @@ spec:
         memory: 64Mi
 
 ---
-# The shared PostgreSQL server runs in Docker on the same host, outside the cluster.
-# Pods reach its published port through db.owenadirah.com (DNS-only record pointing
-# at the node). PostgreSQL sees them as 172.19.0.1 and pg_hba allows only TLS
-# connections from there to the schoolcrm database as the schoolcrm role.
+# The shared PostgreSQL server is the `postgres` StatefulSet in the cluster's
+# `postgres` namespace (gg-garage's zarf/helm/postgres). Its NetworkPolicy admits
+# this namespace, and pg_hba allows only TLS connections from the pod range to the
+# schoolcrm database as the schoolcrm role.
 apiVersion: v1
 kind: Service
 metadata:
@@ -58,7 +58,7 @@ metadata:
   namespace: schoolcrm
 spec:
   type: ExternalName
-  externalName: db.owenadirah.com
+  externalName: postgres.postgres.svc.cluster.local
 
 ---
 # local-path's default class deletes the host directory with the claim. RAG files are
