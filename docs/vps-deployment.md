@@ -160,16 +160,13 @@ settings, so k3s can pull without a credential.
 
 ## Backups
 
-**On owezzy-nation the host timer below is not installed yet** (it used the
-Docker PostgreSQL container on owezzy-db). Until it is ported, the shared
-server's `postgres-backup` CronJob (gg-garage `zarf/helm/postgres`) dumps the
-`schoolcrm` database nightly at 03:15 UTC to R2 `gg-garage-backups`
-(see that chart's README); the RAG files volume is not backed up yet.
-
-On owezzy-db, a nightly job copied SchoolCRM off the host to the R2 bucket
-`schoolcrm-backups`. Backups are encrypted on the VPS before upload and can be
-decrypted only with the "SchoolCRM Backups" private key, which is held by the
-owner (password manager) and never on the VPS.
+A nightly CronJob copies SchoolCRM off the node to the R2 bucket
+`schoolcrm-backups`. Backups are encrypted in the cluster before upload and can
+be decrypted only with the "SchoolCRM Backups" private key, which is held by
+the owner (password manager) and never on the node. The shared server's own
+`postgres-backup` CronJob (gg-garage `zarf/helm/postgres`) also dumps the
+`schoolcrm` database, unencrypted, to `gg-garage-backups` for 14 days; it does
+not cover the RAG files.
 
 | What | Where in R2 | Kept |
 |---|---|---|
@@ -178,34 +175,47 @@ owner (password manager) and never on the VPS.
 | SHA-256 of both encrypted files | `database/daily/<UTC time>/SHA256SUMS` | 35 days |
 | Final Railway dump, 30 October 2026 | `database/2026-10-30/` | permanently |
 
-`zarf/vps/backup/schoolcrm-backup.sh` dumps the database, checks the dump
-reads back (`pg_restore --list`), archives the RAG files, encrypts both with
-the public key in `/opt/schoolcrm/backup-gpg`, uploads them with rclone and
-checks each object's size in R2. `schoolcrm-backup.timer` runs it at 03:45
-UTC, 30 minutes after GG-Garage's `pg-backup.timer`. The R2 token in
-`/opt/schoolcrm/secrets/r2.env` has Object Read & Write on `schoolcrm-backups`
-only. Install or update on the VPS as root:
+`schoolcrm-backup` (`zarf/k8s/vps/backup`, applied by Flux with the services)
+runs at 03:45 UTC, 30 minutes after `postgres-backup`. Its `dump` step connects
+to the shared server over TLS as the `schoolcrm` role, dumps the database,
+checks the dump reads back (`pg_restore --list`), archives the `rag-files`
+volume (mounted read-only) and encrypts both to the public key. Its `upload`
+step sees only the encrypted files: it uploads them with rclone and checks each
+object's size in R2.
+
+Everything it needs from outside git is in the Secret `schoolcrm-backup`: an R2
+API token with Object Read & Write on `schoolcrm-backups` only, and the public
+key. Until it exists, each night's Job fails with a message naming the missing
+value. Put the token in a local file with mode 0600 (`R2_ACCESS_KEY_ID`,
+`R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT=https://<account id>.r2.cloudflarestorage.com`,
+`R2_BUCKET=schoolcrm-backups`, one per line). On the machine with the key,
+export the public key, create the Secret, then delete both files:
 
 ```sh
-install -m 0700 schoolcrm-backup.sh /opt/schoolcrm/schoolcrm-backup.sh
-install -m 0644 schoolcrm-backup.service schoolcrm-backup.timer /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now schoolcrm-backup.timer
+gpg --export --armor 652B9E603ACD86BBB95787E7951DA669B31CB5A4 >public-key.asc
+kubectl -n schoolcrm create secret generic schoolcrm-backup \
+  --from-env-file=r2.env --from-file=public-key.asc
+rm r2.env public-key.asc
 ```
 
-Check it with `systemctl list-timers schoolcrm-backup.timer` and
-`journalctl -u schoolcrm-backup`; a successful night ends with
-`uploaded schoolcrm.dump.gpg and rag-files.tar.gz.gpg to …`. Run one now with
-`systemctl start schoolcrm-backup`.
+Run one now and check it; a successful run ends with
+`uploaded schoolcrm.dump.gpg and rag-files.tar.gz.gpg to …`:
+
+```sh
+kubectl -n schoolcrm create job backup-now --from=cronjob/schoolcrm-backup
+kubectl -n schoolcrm logs job/backup-now --all-containers
+kubectl -n schoolcrm delete job backup-now
+```
 
 **Restore check (monthly, and before trusting a backup).** On the machine that
 holds the private key, download one night's three objects from the R2
 dashboard into a folder, then run `scripts/backup/restore-check.sh <folder>`.
 It verifies the checksums, decrypts (asks for the passphrase), restores into a
 throwaway `pgvector/pgvector:0.8.1-pg18` container and prints every table's
-row count. Compare with production, run on the VPS:
+row count. Compare with production:
 
 ```sh
-docker exec -u postgres postgres psql -d schoolcrm -At -F ' ' -c "
+kubectl -n postgres exec postgres-0 -c postgres -- psql -U postgres -d schoolcrm -At -F ' ' -c "
   select format('%s.%s %s', schemaname, relname,
          (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', schemaname, relname), false, true, '')))[1]::text)
   from pg_stat_user_tables order by schemaname, relname"

@@ -1,0 +1,187 @@
+# Nightly SchoolCRM backup (bead schoolCRM-5ho.9). Dumps the schoolcrm database
+# from the shared PostgreSQL, archives the RAG files volume, checks the dump
+# reads back, encrypts both to the "SchoolCRM Backups" GnuPG key and uploads
+# them to R2 under database/daily/<UTC time>/, the layout that
+# scripts/backup/restore-check.sh reads. The cluster holds only the public
+# key: it can write backups but never read them back.
+#
+# Everything it needs from outside git is in the Secret schoolcrm-backup,
+# created by the owner (docs/vps-deployment.md, Backups): the R2 token
+# (Object Read & Write on schoolcrm-backups only) and the public key, exported
+# from the owner's keyring. Without it the Job fails with a message saying so.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: schoolcrm-backup
+  namespace: schoolcrm
+spec:
+  # 30 minutes after the shared server's own postgres-backup (03:15 UTC).
+  schedule: "45 3 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          volumes:
+            - name: work
+              emptyDir:
+                sizeLimit: 1Gi
+            - name: rag-files
+              persistentVolumeClaim:
+                claimName: rag-files
+                readOnly: true
+            - name: public-key
+              secret:
+                secretName: schoolcrm-backup
+                optional: true
+                items:
+                  - key: public-key.asc
+                    path: public-key.asc
+          initContainers:
+            # Same image as the server, so pg_dump matches PostgreSQL 18 and
+            # pgvector; it also carries gpg and tar.
+            - name: dump
+              image: pgvector/pgvector:0.8.1-pg18
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -euc
+                - |
+                  key=/key/public-key.asc
+                  test -s "$key" || { echo "Secret schoolcrm-backup has no public-key.asc: see docs/vps-deployment.md, Backups" >&2; exit 1; }
+                  umask 077
+                  export GNUPGHOME=/work/gnupg
+                  mkdir -p "$GNUPGHOME" /work/out
+                  gpg --batch --quiet --import "$key"
+                  pg_dump --format=custom --file=/work/schoolcrm.dump
+                  pg_restore --list /work/schoolcrm.dump >/dev/null
+                  tar -C /rag-files -czf /work/rag-files.tar.gz .
+                  for f in schoolcrm.dump rag-files.tar.gz; do
+                    gpg --batch --yes --trust-model always --recipient "$RECIPIENT" \
+                      --output "/work/out/$f.gpg" --encrypt "/work/$f"
+                    rm -f "/work/$f"
+                  done
+                  cd /work/out && sha256sum schoolcrm.dump.gpg rag-files.tar.gz.gpg >SHA256SUMS
+              env:
+                # "SchoolCRM Backups" key; gpg encrypts to its encryption subkey.
+                - name: RECIPIENT
+                  value: "652B9E603ACD86BBB95787E7951DA669B31CB5A4"
+                - name: PGHOST
+                  value: "postgres"
+                - name: PGPORT
+                  value: "5432"
+                - name: PGDATABASE
+                  value: "schoolcrm"
+                - name: PGUSER
+                  value: "schoolcrm"
+                - name: PGSSLMODE
+                  value: "require"
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: api-env
+                      key: SCHOOLCRM_DB_PASSWORD
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                - name: rag-files
+                  mountPath: /rag-files
+                  readOnly: true
+                - name: public-key
+                  mountPath: /key
+                  readOnly: true
+          containers:
+            - name: upload
+              image: rclone/rclone:1.68.2
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -euc
+                - |
+                  for v in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_ENDPOINT R2_BUCKET; do
+                    eval "test -n \"\${$v:-}\"" || { echo "Secret schoolcrm-backup has no $v: see docs/vps-deployment.md, Backups" >&2; exit 1; }
+                  done
+                  # The remote is configured entirely from the environment.
+                  export RCLONE_CONFIG_R2_ENDPOINT="$R2_ENDPOINT"
+                  export RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID"
+                  export RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
+                  stamp=$(date -u +%Y-%m-%dT%H%MZ)
+                  prefix="r2:$R2_BUCKET/database/daily/$stamp"
+                  for f in schoolcrm.dump.gpg rag-files.tar.gz.gpg SHA256SUMS; do
+                    rclone copyto "/work/out/$f" "$prefix/$f"
+                    remote=$(rclone lsf --format s "$prefix/$f")
+                    local_size=$(stat -c %s "/work/out/$f")
+                    test "$remote" = "$local_size" || { echo "$f: R2 has ${remote:-nothing}, expected $local_size bytes" >&2; exit 1; }
+                  done
+                  echo "uploaded schoolcrm.dump.gpg and rag-files.tar.gz.gpg to $R2_BUCKET/database/daily/$stamp"
+              env:
+                - name: RCLONE_CONFIG
+                  value: /dev/null
+                - name: RCLONE_CONFIG_R2_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_R2_PROVIDER
+                  value: Cloudflare
+                # The token can't list buckets, so don't let rclone check that the bucket exists.
+                - name: RCLONE_S3_NO_CHECK_BUCKET
+                  value: "true"
+                # After an upload rclone re-reads the object by version id, which R2
+                # rejects (501). Skip it: the upload's Content-MD5 already makes R2
+                # check the bytes, and the size check below confirms the object.
+                - name: RCLONE_S3_NO_HEAD
+                  value: "true"
+                - name: RCLONE_CACHE_DIR
+                  value: /work/rclone-cache
+                - name: R2_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef: {name: schoolcrm-backup, key: R2_ACCESS_KEY_ID, optional: true}
+                - name: R2_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef: {name: schoolcrm-backup, key: R2_SECRET_ACCESS_KEY, optional: true}
+                - name: R2_ENDPOINT
+                  valueFrom:
+                    secretKeyRef: {name: schoolcrm-backup, key: R2_ENDPOINT, optional: true}
+                - name: R2_BUCKET
+                  valueFrom:
+                    secretKeyRef: {name: schoolcrm-backup, key: R2_BUCKET, optional: true}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 32Mi
+                limits:
+                  cpu: 250m
+                  memory: 128Mi
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                  readOnly: true
