@@ -37,6 +37,8 @@ def pod_specs(docs):
     for doc in docs:
         if doc["kind"] in ("Deployment", "Job"):
             yield doc["metadata"]["name"], doc["spec"]["template"]["spec"]
+        elif doc["kind"] == "CronJob":
+            yield doc["metadata"]["name"], doc["spec"]["jobTemplate"]["spec"]["template"]["spec"]
 
 
 def containers(spec):
@@ -138,7 +140,8 @@ class K8sVPSContractTests(unittest.TestCase):
 
     def test_every_service_runs_the_release_version(self):
         version = json.loads((ROOT / "package.json").read_text())["version"]
-        for name, spec in pod_specs(self.docs["apps"] + self.docs["jobs"]):
+        services = [d for d in self.docs["apps"] + self.docs["jobs"] if d["kind"] != "CronJob"]
+        for name, spec in pod_specs(services):
             for c in containers(spec):
                 self.assertRegex(c["image"], rf"^ghcr\.io/owezzy-tech/schoolcrm-[a-z-]+:v{re.escape(version)}$", name)
                 self.assertEqual(c["imagePullPolicy"], "IfNotPresent", name)
@@ -174,6 +177,35 @@ class K8sVPSContractTests(unittest.TestCase):
             kind, resource = key.split(".")
             used = sum(quantity(c["resources"][kind][resource]) for spec in specs for c in spec["containers"])
             self.assertLessEqual(used, quantity(quota[key]), key)
+
+    def test_backup_is_nightly_encrypted_and_reads_only_what_it_backs_up(self):
+        cron = next(d for d in self.docs["apps"] if d["kind"] == "CronJob")
+        self.assertEqual(cron["metadata"]["name"], "schoolcrm-backup")
+        self.assertEqual(cron["spec"]["schedule"], "45 3 * * *")
+        self.assertEqual(cron["spec"]["timeZone"], "Etc/UTC")
+        self.assertEqual(cron["spec"]["concurrencyPolicy"], "Forbid")
+        spec = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        dump, upload = spec["initContainers"][0], spec["containers"][0]
+        # pg_dump must match the server: PostgreSQL 18 with pgvector.
+        self.assertEqual(dump["image"], "pgvector/pgvector:0.8.1-pg18")
+        script = dump["command"][-1]
+        self.assertLess(script.index("pg_dump"), script.index("pg_restore --list"))
+        self.assertIn("--encrypt", script)
+        env = env_map(dump)
+        self.assertEqual(env["PGSSLMODE"]["value"], "require")
+        self.assertEqual(env["PGUSER"]["value"], "schoolcrm")
+        self.assertEqual(env["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["name"], "api-env")
+        # The volume is mounted read-only, and upload sees only the encrypted output.
+        volumes = {v["name"]: v for v in spec["volumes"]}
+        self.assertTrue(volumes["rag-files"]["persistentVolumeClaim"]["readOnly"])
+        self.assertEqual(volumes["public-key"]["secret"]["secretName"], "schoolcrm-backup")
+        self.assertTrue(all(m.get("readOnly") for m in upload["volumeMounts"]))
+        self.assertNotIn("pg_dump", upload["command"][-1])
+        for name in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET"):
+            ref = env_map(upload)[name]["valueFrom"]["secretKeyRef"]
+            self.assertEqual(ref["name"], "schoolcrm-backup", name)
+        # No key material is kept in git.
+        self.assertFalse(list((VPS / "backup").glob("*.asc")))
 
 
 if __name__ == "__main__":

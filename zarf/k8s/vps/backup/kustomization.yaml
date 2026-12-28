@@ -1,0 +1,8 @@
+# The nightly encrypted backup (vps-backup-cronjob.yaml). Flux applies it with
+# the services (apps/). Its R2 token and the public half of the "SchoolCRM
+# Backups" key come from the owner-created Secret schoolcrm-backup.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: schoolcrm
+resources:
+  - ./vps-backup-cronjob.yaml
